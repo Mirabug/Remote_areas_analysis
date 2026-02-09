@@ -1,0 +1,164 @@
+
+```{r}
+WKDir ="/Users/z5161362/OneDrive - DPIE/Documents/PhD/Remote_areas_analysis/"
+
+library(sf)
+library(dplyr)
+library(galah)
+library(ggplot2)
+library(lwgeom)
+library(RColorBrewer)
+galah_config(email = "jordanmirandamay@gmail.com", atlas = "Australia")
+
+source(paste0(WKDir,"functions.R"))
+```
+
+```{r}
+# This is National parks official park boundaries
+np <- read_sf(dsn = paste0(WKDir,"tenure_npws_estateinternalboundaries/NPWS_EstateInternalBoundaries.shp"))
+np_wol <- subset(np, np$NAME =="Wollemi National Park") #subset out Wollemi np from outer parks
+np_wol_bound <- st_make_valid(np_wol) #fixing broken shapes
+np_wol <- st_union(np_wol_bound) #tuning into one sf 
+np_wol <- st_transform(np_wol, 4326)
+np_wol_buff <- st_buffer(np_wol, dist = 500, nQuadSegs = 30)
+```
+
+
+```{r}
+# This is a shape from qgis.This is used for downloading occurrence records.
+wol_bound <- read_sf(dsn = paste0(WKDir,"bounds/wol_bound_v3.shp")) 
+#plot(wol_bound)
+```
+
+```{r}
+#This is tracks from open street maps, filtered to Wollemi, surprisingly good!
+wol <- read_sf(dsn = paste0(WKDir,"tracks/tracks_wol_v2.shp"))
+#plot(wol$geometry)
+
+wol_tr <- st_intersection(wol,np_wol_buff)
+
+wol_tr <- wol_tr[wol_tr$highway!="construction",]
+wol_tr$highway_com <- wol_tr$highway
+
+wol_tr <- wol_tr %>%
+  mutate(highway_com = case_when(
+    highway %in% c("primary", "secondary", "tertiary") ~ "road",
+    highway %in% c("residential", "unclassified", "service", "escape") ~ "access track",
+    highway %in% c("track") ~ "track",
+    highway %in% c("footway", "steps", "path") ~ "path",))
+```
+
+```{r}
+#This is features from open street maps
+cliff_wol <- read_sf(dsn = paste0(WKDir,"features/cliff_wol_v1.shp"))
+wol_cliff <- st_intersection(cliff_wol,np_wol_buff)
+
+water_wol <- read_sf(dsn = paste0(WKDir,"features/waterways_wol_v1.shp"))
+wol_water <- st_intersection(water_wol,np_wol_buff)
+```
+
+
+```{r}
+# Getting occurrences records
+occ_wol_inat_all <- galah_call() |>
+  galah_identify("Plantae") |>
+  geolocate(wol_bound) |>
+  galah_filter(
+    dataResourceName == "iNaturalist Australia",
+    imageIDsCount >=1
+  ) |>
+  galah_select(institutionID, informationWithheld, raw_informationWithheld, group = "basic") |>
+  atlas_occurrences()
+
+occ_wol_inat <- occ_wol_inat_all %>% filter(is.na(raw_informationWithheld))
+
+# ?galah_filter
+# feilds <- show_all(fields)
+# show_all(profiles) #profile = "ALA",
+```
+
+
+```{r}
+#turning occurrences records into shape file for compatibility
+occ_wol_sp <- galah_record_to_sf (occ_wol_inat)
+#filtering to match national park shapefile
+occ_wol <- st_filter(occ_wol_sp, np_wol)
+```
+
+
+# Its up to here that need running before cost paths
+
+
+
+```{r}
+br <- c(0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5,7,7.5,8,8.5,9,9.5,10,10.5,11,11.5,12)
+col <- c("white","#4E4E4E","#E69F00","black")
+
+wol_map_inat <-
+ggplot() +
+  geom_sf(data = np_wol_buff, fill = "grey95", colour= "grey95") +
+  geom_sf(data = np_wol, fill="grey90", color="grey70") +
+  geom_sf(data = wol_cliff, color="darkgrey", lwd=0.1,lty=3) +
+  geom_sf(data = wol_water, color="lightblue", lwd=0.1) +
+  geom_sf(data = wol_tr, aes(color = highway_com), key_glyph = draw_key_path,lwd=0.3) +
+  scale_color_manual(values=col) +
+  geom_sf(data = occ_wol, color = "cornflowerblue", size=0.3)+
+  theme_bw()+
+ theme(legend.key = element_rect(fill="grey90"))+
+  labs(color="Key")
+
+ggsave(paste0(WKDir,"/plots/wol_map_inat.tif"), device="tif",
+       plot = wol_map_inat, width = 25, height = 30, units = "cm")
+```
+
+```{r}
+near_dist_inat <- dist_points_to_path (occ_wol, wol_tr) #getting the distance from points to nearest path
+
+#plots Crow Dist Histogram of inat points
+br <- c(0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5,7,7.5,8,8.5,9,9.5,10,10.5,11,11.5,12)
+wol_dist_inat <- ggplot(near_dist_inat, aes(cut(near_dist, breaks = br))) + 
+  geom_bar(fill="cornflowerblue") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)))+
+  labs(x="Distance from track (km)")
+ggsave(paste0(WKDir,"/plots/wol_dist_inat.tif"), device="tif",
+       plot = wol_dist_inat, width = 15, height = 10, units = "cm")
+
+# # Plots points that are greater than 2km from track 
+# far_inat <- near_dist_inat[near_dist_inat$near_dist >= 2,]
+# ggplot() +
+#   geom_sf(data = np_wol_bound, color = "darkgrey") +
+#   geom_sf(data = wol, color = "black") +
+#   geom_sf(data = far_inat$geometry, color = "cornflowerblue", size=1)+
+#    theme_bw()
+```
+
+```{r}
+set.seed(42)
+ran <- st_sample(np_wol, size = 10000, type = "random")
+ran_sf <- st_transform(ran, 4326)
+near_dist_ran <- dist_points_to_path (ran_sf, wol_tr)
+
+br <- c(0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5,7,7.5,8,8.5,9,9.5,10,10.5,11,11.5,12)
+
+max(near_dist_ran$near_dist)
+
+#plots Crow Dist Histogram of random points
+ran_dist <- ggplot(near_dist_ran, aes(cut(near_dist, breaks = br))) + 
+  geom_bar() +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)))+
+  labs(x="Distance from track (km)")
+ggsave(paste0(WKDir,"/plots/ran_dist.tif"), device="tif",
+       plot = ran_dist, width = 15, height = 10, units = "cm")
+
+# ggplot() +
+#   geom_sf(data = np_wol, color = "darkgrey") +
+#   geom_sf(data = wol_cr, color = "black") +
+#   geom_sf(data = ran_sf, color = "cornflowerblue", size=0.1)+
+#    theme_bw()
+# gtest, Smirnov test?
+```
+

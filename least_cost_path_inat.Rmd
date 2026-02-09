@@ -1,0 +1,407 @@
+---
+title: "Raster testing"
+output: html_document
+date: "2025-04-29"
+---
+```{r}
+library(terra)
+library(gdistance)
+library(geosphere)
+library(sf)
+library(tictoc)
+library(parallel)
+library(tidyterra)
+library(ggnewscale)
+library(RColorBrewer)
+library(beepr)
+
+WKDir ="/Users/z5161362/OneDrive - DPIE/Documents/PhD/Remote_areas_analysis/"
+```
+
+
+```{r}
+# This section just runs once. It takes the DEM and saves a slope rater than can be loaded in, in the next section.
+file = "DEM/Elevation/2 Metre/"
+filename =list.files(path=paste0(WKDir,file), pattern = ".tif", full.names = FALSE, recursive = FALSE)
+rasters_2 <- lapply(filename, function(fn) terra::rast(paste0(WKDir, file, fn)))
+merged_2  <- do.call(mosaic, c(rasters_2, fun=mean))
+
+file = "DEM/Elevation/1 Metre/"
+filename =list.files(path=paste0(WKDir,file), pattern = ".tif", full.names = FALSE, recursive = FALSE)
+rasters_1 <- lapply(filename, function(fn) terra::rast(paste0(WKDir, file, fn)))
+merged_1  <- do.call(mosaic, c(rasters_1, fun=mean))
+ras_1 <- terra::aggregate(merged_1, fact = 2, fun = mean)
+
+stiched <- terra::merge(ras_1, merged_2)
+rm(ras_1, merged_2)
+
+np_wol_buff_gda94 <- sf::st_transform(np_wol_buff, crs = crs(stiched))
+stiched_wol <- terra::crop(stiched, vect(np_wol_buff_matched), mask=TRUE)
+slope <- terra::terrain(stiched_wol, v="slope", unit="degrees", neighbors=8)
+
+#terra::writeRaster(slope, paste0(WKDir, "DEM/slope.tif"), overwrite = TRUE) ## Commented out to prevent re-writing
+```
+
+
+```{r}
+slope <- terra::rast(paste0(WKDir, "DEM/slope.tif")) # slope from Elvis DEM tiles
+```
+
+
+```{r}
+# Transfering data to DEM CRS
+np_wol_gda94 <- st_transform(np_wol, crs = crs(slope)) # Outline
+np_wol_buff_gda94 <- st_transform(np_wol_buff, crs = crs(slope)) # Buffer
+wol_tr_gda94 <- st_transform(wol_tr, crs = crs(slope)) # Tracks
+occ_wol_gda94 <- st_transform(occ_wol, crs = crs(slope)) # iNaturalist occurrences
+# crs = 4283
+
+slope_wol <- terra::crop(slope, vect(np_wol_buff_gda94), mask=TRUE) # This line takes a while. Try and keep loaded
+```
+
+```{r}
+# Creating test box
+bbox <- ext(150.230, 150.280, -33.190, -33.140)
+bbox_vect <- as.polygons(bbox)
+crs(bbox_vect) <- "EPSG:4283"  
+bbox_proj <- project(bbox_vect, crs(slope))
+slope_crop <- crop(slope, bbox_proj, mask = TRUE) # Slope
+np_wol_crop <- st_crop(np_wol_gda94, bbox_proj, mask = TRUE) # Outline
+np_wol_buff_crop <- st_crop(np_wol_buff_gda94, bbox_proj, mask = TRUE) # Buffer
+wol_tr_crop <- st_crop(wol_tr_gda94, bbox_proj, mask = TRUE) # Tracks
+```
+
+
+```{r}
+slope_raster <- raster::raster(slope_crop) # Change slope_crop to slope for overall run
+```
+
+```{r}
+# Creating test occurrence data set in Smaller box
+bbox_sm <- ext(150.235, 150.275, -33.185, -33.145)
+bbox_vect_sm <- as.polygons(bbox_sm)
+crs(bbox_vect_sm) <- "EPSG:4283"  
+bbox_proj_sm <- project(bbox_vect_sm, crs(slope))
+occ_wol_crop <- st_crop(occ_wol_gda94, bbox_proj_sm, mask = TRUE) # iNaturalist occurrences.
+
+vals <- raster::extract(slope_raster, occ_wol_crop)
+
+# Removing vales that fall on cliff lines
+occ_wol_crop$slope_val <- vals
+occ_wol_crop <- occ_wol_crop[occ_wol_crop$slope_val <= 70| is.na(occ_wol_crop$slope_val), ]
+#To:DO find out which points are removed
+
+#occ_wol_ov70 <- occ_wol_crop
+
+```
+
+
+```{r}
+# Transfering via Toblers Hiking function
+f_exp <- function(x) {
+  ifelse(x > 70, NA, (6 * exp(-3.5 * abs(x/100 + 0.05))))
+}
+cost_raster <- calc(slope_raster, f_exp)
+
+tr <- transition(cost_raster, transitionFunction = mean, directions = 8)
+tr <- geoCorrection(tr, type = "c")
+raster::plot(raster::raster(tr))
+```
+
+
+```{r}
+# Best Cost path for every occurrence
+tic()
+nearest_points <- dist_points_to_path(occ_wol_crop, wol_tr_crop) # Calculates crow distance from point to the path.
+
+points_og <- sf::as_Spatial(nearest_points$geometry)
+points_paths <- sf::as_Spatial(nearest_points$nearest_point_geom)
+
+shortpath_list <- list()
+
+for (i in 1:length(points_og)) {
+  path <- gdistance::shortestPath(tr, # Calculates the "best" cost path
+                                  origin = points_og[i,], 
+                                  goal   = points_paths[i,], 
+                                  output = "SpatialLines")
+  shortpath_list[[i]] <- path
+}
+
+# Combine all into one SpatialLines object
+shortpath_all <- do.call(raster::bind, shortpath_list)
+
+toc()
+```
+
+
+```{r}
+# TO:DO Write cost extraction code for occurrence least cost path
+```
+
+
+```{r}
+# Plotting occurrence least cost path
+crs(shortpath_all) <- crs(cost_raster)
+crs(points_paths) <- crs(cost_raster)
+crs(points_og) <- crs(cost_raster)
+
+col <- c("#7a7a7a","#4E4E4E","#E69F00","black")
+col_slope <- c("black","#993404","#D95F0E","#FE9929","#FED98E","#FFFFD4","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5")
+
+#cost_raster_ <- project(rast(cost_raster), crs(cost_raster))
+
+cost_surface_plot <- ggplot() +
+  geom_spatraster(data = rast(cost_raster), maxcell=10000000, alpha=0.5) +
+  scale_fill_gradientn(colours=col_slope, na.value = "black") +
+  new_scale_colour() +
+ geom_sf(data = wol_tr_crop, aes(color = highway_com), key_glyph = draw_key_path,lwd=0.5) +
+  scale_color_manual(values=col) +
+  geom_sf(data = st_as_sf(shortpath_all), color = "black", size=7, linetype = "dotted")+
+  geom_sf(data = st_as_sf(points_paths), color = "black", size=1)+
+   geom_sf(data = st_as_sf(points_og), color = "black", size=3, shape=17)+
+  theme_bw()+
+   scale_x_continuous( expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+ theme(legend.key = element_rect(fill="grey90")) +
+  labs(color="Key")+
+coord_sf(crs = "WGS84") 
+
+
+ggsave(paste0(WKDir,"/plots/dev_costpath_V5.pdf"), device="pdf",
+       plot = cost_surface_plot, width = 35, height = 30, units = "cm")
+
+#brewer.pal(8, "YlOrBr")
+```
+
+
+```{r}
+# Grid points of n
+n <- 1000
+grid <- st_sample(st_as_sf(bbox_proj_sm), size = n, type = "regular") # Change bbox_proj_sm to np_wol_gda94 for overall run
+grid_sf <- st_sf(geometry = grid)
+
+```
+
+```{r} 
+grid_wol_crop <- st_transform(grid_sf, st_crs(slope_raster)) # This should be redundant see if it runs without
+wol_tr_crop <- st_transform(wol_tr_crop, st_crs(slope_raster)) # This should be redundant see if it runs without
+
+tic()
+nearest_points <- dist_points_to_path(grid_wol_crop, wol_tr_crop) #this line calculates closest distance from point to the path.
+
+points_og <- sf::as_Spatial(nearest_points$geometry)
+points_paths <- sf::as_Spatial(nearest_points$nearest_point_geom)
+
+# Pre-allocate a vector for accumulated costs
+accum_costs <- numeric(length(points_og))
+
+# Loop over each origin-goal pair
+for (i in seq_along(points_og)) {
+   # Compute least-cost distance (accumulated cost) directly
+  accum_costs[i] <- tryCatch(
+    costDistance(tr,
+                 fromCoords = points_og[i,], 
+                 toCoords   = points_paths[i,]),
+    error = function(e) {
+      #message(" Skipped run ", i, ": ", e$message)
+      return(NA)
+    }
+  )
+}
+
+toc()
+
+#beep(sound = 1, expr = NULL)
+
+#300 points 1490.69 sec elapsed
+```
+
+
+```{r}
+points_og_sf <- st_as_sf(points_og)
+points_og_sf_cost<- cbind(points_og_sf,accum_costs)
+```
+
+
+```{r}
+#nearest_points_<- cbind(nearest_points,accum_costs)
+#plot(nearest_points_$nearest_distances, nearest_points_$accum_costs)
+
+grid_points_test <- as(points_og_sf_cost, "Spatial")
+vals <- raster::extract(slope_raster, grid_points_test)
+#grid_sf$slope_val <- vals
+#grid_sf <- grid_sf[grid_sf$slope_val <= 70| is.na(grid_sf$slope_val), ] # Removing sample that fall on cliff lines
+grid_points_test$slope_val <- vals
+grid_points_test <- st_as_sf(grid_points_test)
+head(grid_points_test[,1:3], 10)
+```
+
+
+```{r}
+crs(shortpath_all) <- crs(cost_raster)
+crs(points_paths) <- crs(cost_raster)
+crs(points_og) <- crs(cost_raster)
+
+col <- c("#7a7a7a","#4E4E4E","#E69F00","black")
+#col_slope <- c("black","#993404","#D95F0E","#FE9929","#FED98E","#FFFFD4","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5","#FFFFE5")
+col_slope <- c("#993404","#D95F0E","#FE9929","#FED98E","#FFFFD4")
+# "#FFFFE5" "#FFF7BC" "#FEE391" "#FEC44F" "#FE9929" "#EC7014" "#CC4C02" "#8C2D04"
+#cost_raster_ <- project(rast(cost_raster), crs(cost_raster))
+
+cost_surface_plot_test <- 
+  ggplot() +
+  geom_spatraster(data = rast(cost_raster), maxcell=1000000, alpha=0.5) +
+  scale_fill_gradientn(colours=col_slope, na.value = "black") +
+  new_scale_colour() +
+ geom_sf(data = wol_tr_crop, aes(color = highway_com), key_glyph = draw_key_path,lwd=0.5) +
+  scale_color_manual(values=col) +
+  #geom_sf(data = st_as_sf(shortpath_all), color = "black", size=7, linetype = "dotted")+
+  #geom_sf(data = st_as_sf(points_paths), color = "black", size=1)+
+  new_scale_colour() +
+   geom_sf(data = points_og_sf_cost, aes(color = accum_costs), size=3, shape=15)+
+  # scale_fill_gradient(low = "#132B43", high = "#56B1F7",aesthetics = "colour") +
+  scale_fill_gradient(low = "#56B1F7", high = "red",aesthetics = "colour") +
+  theme_bw()+
+   scale_x_continuous( expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+ theme(legend.key = element_rect(fill="grey90")) +
+  labs(color="Key")+
+coord_sf(crs = "WGS84") 
+
+
+ggsave(paste0(WKDir,"/plots/dev_costsurface_test_V7.pdf"), device="pdf",
+       plot = cost_surface_plot_test, width = 35, height = 30, units = "cm")
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+
+
+
+col <- c("white","#4E4E4E","#E69F00","black")
+col_slope <- c("grey70","grey70","grey70","grey70","white","yellow","orange","red", "black")
+wol_slope <-
+  ggplot() +
+  geom_spatraster(data = slop_wol, maxcell=10000000) +
+  scale_fill_gradientn(colours=col_slope, na.value = NA,) +
+  new_scale_colour() +
+  geom_sf(data = np_wol_buff_gda94, fill = NA, colour= "grey95") +
+  geom_sf(data = np_wol_1_gda94, fill=NA, color="grey70") +
+  geom_sf(data = wol_cr_gda94, aes(color = highway_com), key_glyph = draw_key_path,lwd=0.3) +
+  scale_color_manual(values=col) +
+  geom_sf(data = occ_wol, color = "cornflowerblue", size=0.2)+
+  theme_bw()+
+ theme(legend.key = element_rect(fill="grey90")) +
+  labs(color="Key")
+
+
+
+ggsave(paste0(WKDir,"/plots/wol_slope.pdf"), device="pdf",
+       plot = wol_slope, width = 25, height = 30, units = "cm")
+```
+
+```{r}
+shpa<- st_as_sf(shortpath_all, crs(slope_raster))
+#test_costdist <- gdistance::costDistance(tr, fromCoords =points_og[1,], toCoords=points_paths[1,])
+
+
+raster::plot(raster::raster(tr))#, colNA="blue")
+lines(shortpath_all, col="red", lwd=2)
+#points(sites.sp[1:2,])
+
+
+#orig_coords <- st_coordinates(occ_wol_crop)
+#dest_coords <- st_coordinates(target_points)
+#orig_pts <- SpatialPoints(orig_coords, proj4string = CRS(proj4string(slope_raster)))
+#dest_pts <- SpatialPoints(dest_coords, proj4string = CRS(proj4string(slope_raster)))
+
+
+ggplot() +
+  geom_spatraster(data = slop_crop, maxcell=100000) +
+  scale_fill_gradientn(colours=col_slope, na.value = NA,) +
+  new_scale_colour() +
+  #geom_sf(data = np_wol_buff_crop, fill = NA, colour= "grey95") +
+  #geom_sf(data = np_wol_1_crop, fill=NA, color="grey70") +
+  geom_sf(data = wol_cr_crop, aes(color = highway_com), key_glyph = draw_key_path,lwd=1) +
+  scale_color_manual(values=col) +
+  geom_sf(data = nearest_points$nearest_point_geom[37,], color = "red", size=3)+
+  geom_sf(data = nearest_points$geometry[37,], color = "cornflowerblue", size=3)+
+  #geom_sf(data = shpa$geometry, color = "orange", size=2)+
+  theme_bw()+
+ theme(legend.key = element_rect(fill="grey90")) +
+  labs(color="Key")
+
+
+
+
+```
+
+
+
+
+```{r}
+slope_occ <- terra::extract(slop_wol, occ_wol_gda94)
+
+ran <- st_sample(np_wol_1_gda94, size = 20000, type = "random")
+ran_sf <- st_transform(ran, crs = crs(slop_wol))
+ran_sf <- st_sf(ran_sf)
+slope_occ_ran <-terra::extract(slop_wol, ran_sf)
+
+
+ggplot(slope_occ, aes(cut(slope, breaks=c(0,10,20,30,40,50,60,70,80,90,100)))) + 
+  geom_bar(position = "dodge") +
+  theme_bw()
+
+ggplot(slope_occ_ran, aes(cut(slope, breaks=c(0,10,20,30,40,50,60,70,80,90,100)))) + 
+  geom_bar(position = "dodge") +
+  theme_bw()
+
+
+
+
+
+
+ggplot() +
+  geom_spatraster(data = slop_crop, maxcell=100000) +
+  scale_fill_gradientn(colours=col_slope, na.value = NA,) +
+  new_scale_colour() +
+  geom_sf(data = np_wol_buff_crop, fill = NA, colour= "grey95") +
+  geom_sf(data = np_wol_1_crop, fill=NA, color="grey70") +
+  geom_sf(data = wol_cr_crop, aes(color = highway_com), key_glyph = draw_key_path,lwd=1) +
+  scale_color_manual(values=col) +
+  geom_sf(data = occ_wol_crop, color = "cornflowerblue", size=1)+
+  theme_bw()+
+ theme(legend.key = element_rect(fill="grey90")) +
+  labs(color="Key")
+
+```
+
+
+```{r}
+## This is the original function but Toblers Hiking flunction is now used
+# f_exp <- function(x) {
+#   ifelse(x > 80, NA, (exp(x/20))) #decreasing the number (20) will increase the steepness of the exp)
+# }
+# cost_raster_e <- calc(slope_raster, f_exp)
+# cost_raster_e <- 1 / (cost_raster_e) #this makes values between 0 and 1. *100 if you want values between 0 and 100.
+```
+
+
+
